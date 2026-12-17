@@ -20,9 +20,26 @@ const connectedProtocol = document.getElementById('connectedProtocol');
 const changeDeviceButton = document.getElementById('changeDeviceButton');
 const rescanButton = document.getElementById('rescanButton');
 let lastRequest = null;
+let lastReport = null;
 
 bindCommandRunner(() => lastRequest);
-bindEndpointRunner(() => lastRequest);
+bindEndpointRunner(() => lastRequest, () => lastReport);
+
+const versionLabel = document.getElementById('st2138Version');
+fetch('/st2138-version')
+  .then(response => {
+    if (!response.ok) throw new Error(`ST2138 version request failed (${response.status}).`);
+    return response.text();
+  })
+  .then(text => {
+    const version = text.trim();
+    if (!version) throw new Error('ST2138 version is empty.');
+    versionLabel.textContent = `ST2138 ${version}`;
+  })
+  .catch(error => {
+    console.warn(error);
+    versionLabel.textContent = 'ST2138 (version unavailable)';
+  });
 
 useJwtCheckbox.addEventListener('change', () => {
   jwtField.hidden = !useJwtCheckbox.checked;
@@ -63,7 +80,7 @@ function fullUrlLabel(rawUrl) {
 async function runScan() {
   const url = urlInput.value.trim();
   if (!url) {
-    setStatus('Enter a device URL to begin.', 'error');
+    setStatus('Enter a Catena node URL to begin.', 'error');
     urlInput.focus();
     return;
   }
@@ -88,6 +105,7 @@ async function runScan() {
     const report = await scanDevice(lastRequest.protocol, url, lastRequest.jwt, lastRequest.allowInsecureTls,
       (progress) => setStatus(progress, 'working'));
     renderReport(report, url);
+    lastReport = report;
     connectedHost.textContent = fullUrlLabel(url);
     connectedProtocol.textContent = `${lastRequest.protocol.toUpperCase()}${lastRequest.allowInsecureTls ? ' · TLS unverified' : ''}`;
     connectionLed.classList.remove('is-working', 'is-failed');
@@ -113,7 +131,7 @@ async function runScan() {
     setStatus(error.message, 'error');
   } finally {
     scanButton.disabled = false;
-    scanButton.querySelector('span').textContent = 'Start scan';
+    scanButton.querySelector('span').textContent = 'Scan node';
   }
 }
 
@@ -135,6 +153,7 @@ rescanButton.addEventListener('click', async () => {
 
 changeDeviceButton.addEventListener('click', () => {
   lastRequest = null;
+  lastReport = null;
   jwtTokenInput.value = '';
   useJwtCheckbox.checked = false;
   insecureTlsCheckbox.checked = false;

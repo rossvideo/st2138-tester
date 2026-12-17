@@ -3,9 +3,10 @@ import * as grpc from '@grpc/grpc-js';
 import * as protoLoader from '@grpc/proto-loader';
 import path from 'path';
 import { validateEndpointResponse } from './response-validation';
+import { readSseEvents } from '../openapi/endpoint-audit';
 import { grpcComponentsToDeviceModel, validateGrpcComponents } from './device-scan';
 import { runSt2138ValidateJsOnModel, St2138ValidateResult } from '../validation/st2138-cli-validator';
-import { restTransportOptions, grpcTransport, streamCollector, grpcDeadline, DEVICE_REQUEST_TIMEOUT_MS } from '../security/device-transport';
+import { restTransportOptions, connectStreamTransportOptions, grpcTransport, streamCollector, grpcDeadline, captureGrpcConnect, DEVICE_REQUEST_TIMEOUT_MS } from '../security/device-transport';
 
 type ManualEndpointRequest = {
   protocol: 'rest' | 'grpc';
@@ -15,7 +16,15 @@ type ManualEndpointRequest = {
   slot: number | null;
   body?: unknown;
   isStream?: boolean;
+  knownParamOids?: string[];
 };
+
+function requireKnownParamOids(knownParamOids?: string[]): string[] {
+  if (!knownParamOids) {
+    throw new Error('Refresh the page and run a new scan before checking parameter metadata manually. This report did not supply the expected OIDs.');
+  }
+  return knownParamOids;
+}
 
 function normalizeBaseUrl(rawUrl: string): string {
   const candidate = /^https?:\/\//i.test(rawUrl.trim()) ? rawUrl.trim() : `https://${rawUrl.trim()}`;
@@ -108,6 +117,14 @@ export async function runManualEndpoint(input: ManualEndpointRequest & { request
     const requestUrl = `${baseUrl}${input.endpoint}`;
 
     try {
+      const { pathname, searchParams } = new URL(requestUrl);
+      const metadataStream = input.isStream && method === 'GET'
+        ? /\/\d+\/param-info\/(?:(.+)\/)?stream$/.exec(pathname) : null;
+      const paramInfoScope = metadataStream ? {
+        prefix: metadataStream[1]?.split('/').map(decodeURIComponent).join('/') ?? '',
+        recursive: searchParams.has('recursive'),
+        knownOids: requireKnownParamOids(input.knownParamOids)
+      } : undefined;
       const response = await axios.request({
         ...restTransportOptions(),
         url: requestUrl,
@@ -115,11 +132,19 @@ export async function runManualEndpoint(input: ManualEndpointRequest & { request
         data: input.body,
         timeout: DEVICE_REQUEST_TIMEOUT_MS,
         responseType: input.isStream ? 'stream' : 'json',
+        ...(input.isStream && /\/connect(?:\?|$)/.test(input.endpoint) ? await connectStreamTransportOptions(requestUrl) : {}),
         validateStatus: () => true
       });
-      const payload = input.isStream ? await captureSse(response.data) : response.data;
+      if (input.isStream && /\/connect(?:\?|$)/.test(input.endpoint) && response.status >= 200 && response.status < 300
+        && !/^text\/event-stream(?:\s*;|$)/i.test(String(response.headers['content-type'] || ''))) {
+        response.data.destroy();
+        throw new Error('Connect response must use the text/event-stream content type.');
+      }
+      const payload = paramInfoScope && response.status >= 200 && response.status < 300
+        ? await readSseEvents(response.data, true)
+        : input.isStream ? await captureSse(response.data) : response.data;
       const validation = await validateEndpointResponse({
-        protocol: 'rest', method, endpoint: input.endpoint, status: response.status, payload, isStream: input.isStream
+        protocol: 'rest', method, endpoint: input.endpoint, status: response.status, payload, isStream: input.isStream, paramInfoScope
       });
       return {
         protocol: 'rest' as const,
@@ -158,18 +183,25 @@ export async function runManualEndpoint(input: ManualEndpointRequest & { request
     : { ...(parsedRequest && typeof parsedRequest === 'object' && !Array.isArray(parsedRequest) ? parsedRequest : {}), slot: input.slot };
 
   try {
-    const payload = input.isStream
-      ? await callStream(client, rpcMethod, request)
+    const isStream = Boolean(Service.service[rpcMethod].responseStream);
+    const paramInfoScope = rpcMethod === 'ParamInfoRequest' ? {
+      prefix: typeof request?.oid_prefix === 'string' ? request.oid_prefix : '',
+      recursive: Boolean(request?.recursive),
+      knownOids: requireKnownParamOids(input.knownParamOids)
+    } : undefined;
+    const payload = isStream
+      ? rpcMethod === 'Connect' ? await captureGrpcConnect(client, request) : await callStream(client, rpcMethod, request)
       : await callUnary(client, rpcMethod, request);
     let validation;
-    if (rpcMethod === 'DeviceRequest' && input.isStream) {
+    if (rpcMethod === 'DeviceRequest' && isStream) {
       const deviceValidation = await runSt2138ValidateJsOnModel(
         grpcComponentsToDeviceModel(Number((request as any).slot), payload as any[])
       );
       validation = await validateGrpcComponents(payload as any[], deviceValidation);
     } else {
       validation = await validateEndpointResponse({
-        protocol: 'grpc', method: rpcMethod, endpoint: input.endpoint, status: 0, payload, isStream: input.isStream
+        protocol: 'grpc', method: rpcMethod, endpoint: input.endpoint, status: 0, payload, isStream, paramInfoScope,
+        componentRequest: rpcMethod === 'GetComponent' ? request : undefined
       });
     }
     return {

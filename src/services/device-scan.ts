@@ -4,10 +4,13 @@ import * as protoLoader from '@grpc/proto-loader';
 import path from 'path';
 import { runEndpointAudit } from '../openapi/endpoint-audit';
 import { getOpenApiSpec, OpenApiSpecInfo } from '../openapi/openapi-spec';
-import { runGrpcApiChecks, runGrpcMemberChecks, runRestMemberChecks } from './member-checks';
+import { collectComponents, runGrpcApiChecks, runGrpcMemberChecks, runRestMemberChecks } from './member-checks';
 import { runSt2138ValidateJsOnModel, runSt2138ValidateResponse } from '../validation/st2138-cli-validator';
 import { validateEndpointResponse, ResponseValidation } from './response-validation';
-import { restTransportOptions, grpcTransport, streamCollector, mapDeviceSlots, grpcDeadline, DEVICE_REQUEST_TIMEOUT_MS } from '../security/device-transport';
+import { normalizeProtoModel, restoreIntegerChoiceDefaults, restoreGrpcDescriptorDefaults } from './grpc-model';
+import { restTransportOptions, grpcTransport, streamCollector, mapDeviceSlots, grpcDeadline, captureGrpcConnect, DEVICE_REQUEST_TIMEOUT_MS } from '../security/device-transport';
+
+export { restoreGrpcDescriptorDefaults } from './grpc-model';
 
 type DiscoveryAttempt = {
   endpoint: string;
@@ -16,17 +19,6 @@ type DiscoveryAttempt = {
   validation?: ResponseValidation;
   error?: string;
   unreachable?: boolean;
-};
-
-const GRPC_ALARM_SEVERITY_VALUES: Record<string, number> = {
-  EMERGENCY: 0,
-  ALERT: 1,
-  CRITICAL: 2,
-  ERROR: 3,
-  WARNING: 4,
-  NOTICE: 5,
-  INFORMATIONAL: 6,
-  DEBUG: 7
 };
 
 const UNREACHABLE_NETWORK_CODES = new Set([
@@ -49,7 +41,7 @@ function normalizeDeviceUrl(rawUrl: string): string {
   const parsed = new URL(candidate);
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('The device URL must use HTTP or HTTPS.');
+    throw new Error('The node URL must use HTTP or HTTPS.');
   }
 
   return parsed.toString().replace(/\/+$/, '');
@@ -180,65 +172,6 @@ function assembleGrpcDevice(slot: number, components: any[]): Record<string, any
   }
 
   return model;
-}
-
-function normalizeProtoModel(value: any): any {
-  if (Array.isArray(value)) return value.map(normalizeProtoModel);
-  if (!value || typeof value !== 'object') return value;
-
-  const normalized: Record<string, any> = {};
-  for (const [key, child] of Object.entries(value)) {
-    if (key === 'kind' || child === null || child === undefined) continue;
-    normalized[key] = key === 'severity' && typeof child === 'string'
-      && Object.prototype.hasOwnProperty.call(GRPC_ALARM_SEVERITY_VALUES, child)
-      ? GRPC_ALARM_SEVERITY_VALUES[child]
-      : normalizeProtoModel(child);
-  }
-  return normalized;
-}
-
-function restoreIntegerChoiceDefaults(value: any): void {
-  if (!value || typeof value !== 'object') return;
-  if (Array.isArray(value)) {
-    value.forEach(restoreIntegerChoiceDefaults);
-    return;
-  }
-
-  const choices = value.int32_choice?.choices;
-  if (Array.isArray(choices)) {
-    for (const choice of choices) {
-      if (choice.value === undefined) choice.value = 0;
-    }
-  }
-
-  if (value.commands && typeof value.commands === 'object') {
-    for (const command of Object.values(value.commands) as Array<Record<string, any>>) {
-      command.response ??= false;
-    }
-  }
-
-  Object.values(value).forEach(restoreIntegerChoiceDefaults);
-}
-
-export function restoreGrpcDescriptorDefaults(model: Record<string, any>): void {
-  const restoreParamMap = (paramMap: any) => {
-    if (!paramMap || typeof paramMap !== 'object' || Array.isArray(paramMap)) return;
-    for (const descriptor of Object.values(paramMap) as Array<Record<string, any>>) {
-      if (!descriptor || typeof descriptor !== 'object') continue;
-      descriptor.read_only ??= false;
-      if (descriptor.params) restoreParamMap(descriptor.params);
-    }
-  };
-
-  restoreParamMap(model.params);
-  if (model.commands && typeof model.commands === 'object') {
-    for (const command of Object.values(model.commands) as Array<Record<string, any>>) {
-      if (!command || typeof command !== 'object') continue;
-      command.read_only ??= false;
-      command.response ??= false;
-      if (command.params) restoreParamMap(command.params);
-    }
-  }
 }
 
 export function grpcComponentsToDeviceModel(slot: number, components: any[]): Record<string, any> {
@@ -472,6 +405,9 @@ export async function scanRestDevice(rawUrl: string, specOverride?: OpenApiSpecI
 
   const spec = specOverride || await getOpenApiSpec();
   const endpoints = spec.endpoints.filter((endpoint) => !/\/command(?:\/|$)/i.test(endpoint.pathTemplate));
+  if (!endpoints.some(endpoint => endpoint.pathTemplate === '/{slot}/component/{kind}/{fqoid}' && endpoint.method === 'GET')) {
+    endpoints.push({ pathTemplate: '/{slot}/component/{kind}/{fqoid}', method: 'GET', isStream: false, operationId: 'Component' });
+  }
   const memberEndpoints = endpoints.filter((endpoint) =>
     endpoint.pathTemplate.includes('{fqoid}')
     && /\/param(?:-info)?\/\{fqoid\}/.test(endpoint.pathTemplate)
@@ -491,7 +427,7 @@ export async function scanRestDevice(rawUrl: string, specOverride?: OpenApiSpecI
     }
     return undefined;
   };
-  onProgress?.('Auditing device-wide REST endpoints…');
+  onProgress?.('Auditing node-wide REST endpoints…');
   const endpointAudit = await runEndpointAudit(client, deviceEndpoints, {
     deviceUrl,
     apiPrefix: spec.apiPrefix,
@@ -505,18 +441,20 @@ export async function scanRestDevice(rawUrl: string, specOverride?: OpenApiSpecI
   for (const slot of slots) {
     onProgress?.(`Auditing REST endpoints and parameters for slot ${slot}…`);
     const slotModel = slotResults.find((result) => result.slot === slot && result.model)?.model;
+    const memberChecks = slotResults.find((result) => result.slot === slot)?.memberChecks?.checks || [];
+    const knownParamOids = memberChecks.map(member => member.path);
     const languages = await supportedLanguages(client, deviceUrl, spec.apiPrefix, slot);
     endpointAudit.push(...await runEndpointAudit(client, slotEndpoints, {
       deviceUrl,
       apiPrefix: spec.apiPrefix,
       sampleSlot: slot,
       sampleLanguageCode: languages[0] || '',
-      deviceModel: slotModel
+      deviceModel: slotModel,
+      knownParamOids
     }, {
       skipReason: (endpoint, context) => skipRestEndpoint(endpoint, context.deviceModel, languages.length)
     }));
 
-    const memberChecks = slotResults.find((result) => result.slot === slot)?.memberChecks?.checks || [];
     for (const member of memberChecks) {
       endpointAudit.push(...await runEndpointAudit(client, memberEndpoints, {
         deviceUrl,
@@ -524,9 +462,18 @@ export async function scanRestDevice(rawUrl: string, specOverride?: OpenApiSpecI
         sampleSlot: slot,
         sampleLanguageCode: languages[0] || '',
         deviceModel: slotModel,
+        knownParamOids,
         fqoid: member.path,
         memberType: 'Parameter',
         memberReadOnly: member.readOnly
+      }));
+    }
+
+    const componentEndpoints = slotEndpoints.filter(endpoint => endpoint.pathTemplate === '/{slot}/component/{kind}/{fqoid}');
+    for (const component of collectComponents(slotModel, languages)) {
+      endpointAudit.push(...await runEndpointAudit(client, componentEndpoints, {
+        deviceUrl, apiPrefix: spec.apiPrefix, sampleSlot: slot, sampleLanguageCode: languages[0] || '',
+        fqoid: component.oid, componentKind: component.kind, memberType: component.memberType
       }));
     }
 
@@ -626,6 +573,8 @@ export async function scanGrpcDevice(rawUrl: string, onProgress?: ScanProgress) 
       validation?: ResponseValidation | ResponseValidation[];
       manualRequest?: unknown;
       manualBody?: unknown;
+      recursive?: boolean;
+      componentCommandType?: string | number;
     }> = [];
     endpointAudit.push({
       endpoint: 'CatenaService.GetPopulatedSlots',
@@ -646,6 +595,30 @@ export async function scanGrpcDevice(rawUrl: string, onProgress?: ScanProgress) 
       responsePreview: JSON.stringify({ slots }, null, 2),
       title: 'Discover populated slots',
       validation: slotListValidation
+    });
+    onProgress?.('Checking the Connect update stream…');
+    let connectPayload: unknown[] | undefined;
+    let connectError: unknown;
+    try {
+      connectPayload = await captureGrpcConnect(client, {});
+    } catch (error) {
+      connectError = error;
+    }
+    const connectStatus = connectError && typeof (connectError as { code?: unknown }).code === 'number'
+      ? (connectError as { code: number }).code : connectError ? -1 : 0;
+    const connectValidation = connectError ? null : await validateEndpointResponse({
+      protocol: 'grpc', method: 'Connect', endpoint: 'CatenaService.Connect',
+      status: 0, payload: connectPayload, isStream: true
+    });
+    endpointAudit.push({
+      endpoint: 'CatenaService.Connect', pathTemplate: 'CatenaService.Connect',
+      slot: null, method: 'READ', operation: 'READ', isStream: true, mutating: false,
+      tested: true, status: connectStatus, ok: connectValidation?.ok === true,
+      notImplemented: connectStatus === grpc.status.UNIMPLEMENTED, warning: false,
+      schemaValid: connectValidation?.ok === true,
+      note: connectError ? (connectError instanceof Error ? connectError.message : String(connectError)) : connectValidation!.note,
+      requestPreview: '{}', responsePreview: connectError ? '(no response)' : JSON.stringify(connectPayload, null, 2),
+      title: 'Open streaming session', validation: connectValidation ?? undefined, manualRequest: {}
     });
     onProgress?.(`Found ${slots.length} populated slot(s): ${slots.join(', ')}. Loading device models…`);
     const slotResults = await mapDeviceSlots(slots, async (slot) => {
@@ -737,6 +710,8 @@ export async function scanGrpcDevice(rawUrl: string, onProgress?: ScanProgress) 
           oid: check.oid,
           operation: check.operation || 'READ',
           manualRequest: check.manualRequest,
+          recursive: check.recursive,
+          componentCommandType: check.componentCommandType,
           validation: check.validation,
           resourceGroup: check.resourceGroup,
           resourceKey: check.resourceKey,
@@ -755,7 +730,6 @@ export async function scanGrpcDevice(rawUrl: string, onProgress?: ScanProgress) 
       { method: 'ExternalObjectRequest', title: 'Read external object', reason: 'No external-object identifiers were discoverable in the device model.', operation: 'READ' },
       { method: 'MultiSetValue', title: 'Set multiple parameter values', reason: 'Batch writes are not run because the scan cannot guarantee transactional restoration.', operation: 'UPDATE' },
       { method: 'UpdateSubscriptions', title: 'Update subscriptions', reason: 'Subscription changes are not required for a model scan.', resourceGroup: 'Subscriptions', operation: 'UPDATE' },
-      { method: 'Connect', title: 'Open streaming session', reason: 'A long-lived session is not required for this scan.', operation: 'CREATE' },
       { method: 'AddLanguage', title: 'Add language pack', reason: 'Adding a language mutates device configuration.', operation: 'CREATE' },
       { method: 'RefreshToken', title: 'Refresh access token', reason: 'The scan does not establish an authenticated token session.', operation: 'UPDATE' },
       { method: 'RevokeAccess', title: 'Revoke access', reason: 'Access revocation is destructive and cannot be restored by the scan.', operation: 'DELETE' }

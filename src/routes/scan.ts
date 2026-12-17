@@ -11,7 +11,7 @@ export function createScanRoutes(access: ReturnType<typeof createLocalAccess>) {
     const input = req.body;
     if (!input || typeof input !== 'object' || Array.isArray(input)
       || typeof input.url !== 'string' || !input.url.trim() || input.url.length > 2048) {
-      res.status(400).json({ message: 'A valid device URL is required.' });
+      res.status(400).json({ message: 'A valid Catena node URL is required.' });
       return;
     }
     if (input.allowInsecureTls !== undefined && typeof input.allowInsecureTls !== 'boolean') {
@@ -39,6 +39,11 @@ export function createScanRoutes(access: ReturnType<typeof createLocalAccess>) {
     if (operation === 'endpoint' && (typeof input.method !== 'string' || !input.method.trim() || input.method.length > 64
       || typeof input.endpoint !== 'string' || !input.endpoint.trim() || input.endpoint.length > 4096)) {
       res.status(400).json({ message: 'A valid endpoint and method are required.' });
+      return;
+    }
+    if (operation === 'endpoint' && input.knownParamOids !== undefined
+      && (!Array.isArray(input.knownParamOids) || input.knownParamOids.some((oid: unknown) => typeof oid !== 'string'))) {
+      res.status(400).json({ message: 'Known parameter OIDs must be an array of strings.' });
       return;
     }
     access.authorize(req, res, () => { void runOperation(req, res, operation); });

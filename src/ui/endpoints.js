@@ -1,4 +1,5 @@
 import { runEndpoint } from './api.js';
+import { responseValidationOutput } from './validation.js';
 
 function parseOptionalJson(text, label) {
   if (!text.trim()) return undefined;
@@ -9,7 +10,7 @@ function parseOptionalJson(text, label) {
   }
 }
 
-export function bindEndpointRunner(getConnection) {
+export function bindEndpointRunner(getConnection, getReport) {
   const container = document.getElementById('endpointAudit');
 
   container.addEventListener('submit', async (event) => {
@@ -21,6 +22,7 @@ export function bindEndpointRunner(getConnection) {
     const method = form.dataset.method;
     const endpoint = form.dataset.endpoint;
     const protocol = form.dataset.protocol || connection.protocol;
+    const slot = form.dataset.slot === '' ? null : Number(form.dataset.slot);
     const status = form.querySelector('.endpoint-manual-status');
     const output = form.querySelector('.endpoint-manual-response');
     const button = form.querySelector('button[type="submit"]');
@@ -53,6 +55,9 @@ export function bindEndpointRunner(getConnection) {
     output.hidden = false;
 
     try {
+      const knownParamOids = form.hasAttribute('data-param-info-stream')
+        ? getReport()?.slots.find(entry => entry.slot === slot)?.memberChecks?.checks.map(check => check.path)
+        : undefined;
       const result = await runEndpoint({
         protocol,
         url: connection.url,
@@ -60,22 +65,15 @@ export function bindEndpointRunner(getConnection) {
         ...(connection.jwt ? { jwt: connection.jwt } : {}),
         method,
         endpoint,
-        slot: form.dataset.slot === '' ? null : Number(form.dataset.slot),
+        slot,
+        knownParamOids,
         body,
         isStream: form.dataset.stream === 'true'
       });
-      const validation = result.validation;
       output.textContent = JSON.stringify({
         response: result.response,
-        validation: validation ? {
-          schema: validation.schema,
-          ran: validation.ran,
-          ok: validation.ok,
-          note: validation.note,
-          diagnostics: validation.stdout
-            ? [validation.stdout]
-            : validation.results?.map((item) => item.stdout || item.error)
-        } : null
+        ...(result.error ? { error: result.error } : {}),
+        validation: responseValidationOutput(result.validation)
       }, null, 2);
       output.dataset.outcome = result.ok ? 'pass' : 'fail';
       status.textContent = result.ok
